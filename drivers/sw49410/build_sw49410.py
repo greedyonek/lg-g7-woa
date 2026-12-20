@@ -121,7 +121,9 @@ Export-PfxCertificate -Cert $c -FilePath '{pfx}' -Password $pw | Out-Null
 Export-Certificate -Cert $c -FilePath '{cer}' | Out-Null
 Write-Output ("Thumbprint=" + $c.Thumbprint)
 """
-    run(["powershell", "-NoProfile", "-Command", ps_cert])
+    ps_env = os.environ.copy()
+    ps_env.pop("PSModulePath", None)
+    run(["powershell.exe", "-NoProfile", "-Command", ps_cert], env=ps_env)
 
     signtool = next((sdk / "bin").rglob("x64/signtool.exe"))
     for target in (pkg_dir / "sw49410_touch.sys", pkg_dir / "sw49410_touch.cat"):
