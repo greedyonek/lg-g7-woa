@@ -111,19 +111,22 @@ def main():
     inf2cat = next((wdk_x64 / "bin").rglob("x86/Inf2Cat.exe"))
     run([str(inf2cat), f"/driver:{pkg_dir}", "/os:10_VB_ARM64"], cwd=pkg_dir)
 
-    # Create test signing certificate and sign .sys + .cat
+    # Create test signing certificate using pure .NET in pwsh (zero module/store dependencies)
     pfx = out_dir / "sw49410_test.pfx"
     cer = pkg_dir / "sw49410_test.cer"
     ps_cert = f"""
-$c = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=LG G7 SW49410 Test Signer' -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -CertStoreLocation Cert:\\CurrentUser\\My -NotAfter (Get-Date).AddYears(10)
-$pw = ConvertTo-SecureString -String 'sw49410' -Force -AsPlainText
-Export-PfxCertificate -Cert $c -FilePath '{pfx}' -Password $pw | Out-Null
-Export-Certificate -Cert $c -FilePath '{cer}' | Out-Null
-Write-Output ("Thumbprint=" + $c.Thumbprint)
+$ErrorActionPreference = 'Stop'
+$rsa = [System.Security.Cryptography.RSA]::Create(2048)
+$req = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=LG G7 SW49410 Test Signer', $rsa, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+$eku = [System.Security.Cryptography.OidCollection]::new()
+[void]$eku.Add([System.Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.3.3'))
+$req.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]::new($eku, $false))
+$cert = $req.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddYears(10))
+[IO.File]::WriteAllBytes('{cer}', $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+[IO.File]::WriteAllBytes('{pfx}', $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, 'sw49410'))
+Write-Output ("Thumbprint=" + $cert.Thumbprint)
 """
-    ps_env = os.environ.copy()
-    ps_env.pop("PSModulePath", None)
-    run(["powershell.exe", "-NoProfile", "-Command", ps_cert], env=ps_env)
+    run(["pwsh", "-NoProfile", "-Command", ps_cert])
 
     signtool = next((sdk / "bin").rglob("x64/signtool.exe"))
     for target in (pkg_dir / "sw49410_touch.sys", pkg_dir / "sw49410_touch.cat"):
