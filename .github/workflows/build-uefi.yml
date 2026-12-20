@@ -7,6 +7,13 @@ on:
         description: 'EDK2 toolchain (CLANG38 or GCC5)'
         required: false
         default: 'CLANG38'
+      release_tag:
+        description: 'GitHub Release tag to publish artifacts to'
+        required: false
+        default: 'uefi-2026-dsdtfix'
+
+permissions:
+  contents: write
 
 jobs:
   build-uefi:
@@ -24,6 +31,104 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/edk2-porting/edk2-msm.git edk2-msm
 
+      - name: Patch and recompile judyln DSDT.aml
+        working-directory: edk2-msm
+        run: |
+          python3 - <<'PY'
+          import os, re, shutil, subprocess, glob
+
+          # Check EFICHIPINFO_MAX_ID_LENGTH
+          for p in glob.glob('**/EFIChipInfo.h', recursive=True):
+              txt = open(p, errors='ignore').read()
+              m = re.search(r'EFICHIPINFO_MAX_ID_LENGTH\s+(\d+)', txt)
+              if m:
+                  print(f'Found EFICHIPINFO_MAX_ID_LENGTH = {m.group(1)} in {p}')
+
+          # Prepare ACPI build directory
+          work = 'Build_DSDT_judyln'
+          shutil.rmtree(work, ignore_errors=True)
+          os.makedirs(work)
+          for src_dir in [
+              'Silicon/Qualcomm/sdm845/AcpiTables',
+              'Platform/LG/sdm845/AcpiTables',
+              'Platform/LG/sdm845/AcpiTables/judyln',
+          ]:
+              for f in glob.glob(os.path.join(src_dir, '*.asl')) + glob.glob(os.path.join(src_dir, '*.dsl')):
+                  shutil.copy2(f, work)
+
+          dsl_path = os.path.join(work, 'DSDT.dsl')
+          dsl = open(dsl_path, encoding='utf-8', errors='replace').read()
+
+          # Fix SIDS length (must be >= 16 bytes incl NUL for UpdateNameAslCode)
+          assert 'Name (SIDS, "SDM850")' in dsl, 'SIDS not found in DSDT.dsl'
+          dsl = dsl.replace('Name (SIDS, "SDM850")', 'Name (SIDS, "899800000000000")', 1)
+
+          # Fix SIDM to 16-bit placeholder matching UINT16 CopyMem
+          dsl = dsl.replace('Name (SIDM, 0xfffffffff)', 'Name (SIDM, 0xffff)', 1)
+
+          # Add PLST, TPMA, TDTV, SOSI placeholders right after SOSN / RFAS / TCML
+          if 'Name (PLST,' not in dsl:
+              dsl = dsl.replace(
+                  'Name (SOSN, 0xaaaaaaaabbbbbbbb)',
+                  'Name (SOSN, 0xaaaaaaaabbbbbbbb)\n        Name (PLST, 0xffffffff)',
+                  1
+              )
+          if 'Name (TPMA,' not in dsl:
+              dsl = dsl.replace(
+                  'Name (TCMA, 0xDEADBEEF)',
+                  'Name (TPMA, 0x11111111)\n        Name (TDTV, 0x6654504D)\n        Name (TCMA, 0xDEADBEEF)',
+                  1
+              )
+          if 'Name (SOSI,' not in dsl:
+              dsl = dsl.replace(
+                  'Name (TCML, 0xBEEFDEAD)',
+                  'Name (TCML, 0xBEEFDEAD)\n        Name (SOSI, 0xdeadbeefffffffff)',
+                  1
+              )
+
+          open(dsl_path, 'w', encoding='utf-8').write(dsl)
+
+          # Compile with iasl
+          res = subprocess.run(['iasl', '-ve', 'DSDT.dsl'], cwd=work, capture_output=True, text=True)
+          print(res.stdout[-3000:])
+          print(res.stderr[-2000:])
+          assert res.returncode == 0, f'iasl failed with {res.returncode}'
+
+          aml_path = os.path.join(work, 'DSDT.aml')
+          aml = open(aml_path, 'rb').read()
+          print(f'Compiled DSDT.aml size: {len(aml)} bytes')
+
+          # Verify every UpdateNameAslCode target in MsPlatformDevicesLib.c has safe AML payload length!
+          # AML prefix sizes: 0x0A=1B, 0x0B=2B, 0x0C=4B, 0x0E=8B, 0x0D=NUL-terminated string
+          checks = [
+              (b'SOID', 4), (b'SIDV', 4), (b'SVMJ', 2), (b'SVMI', 2),
+              (b'SDFE', 2), (b'SIDM', 2), (b'SOSN', 8), (b'PLST', 4),
+              (b'RMTB', 4), (b'RMTX', 4), (b'RFMB', 4), (b'RFMS', 4),
+              (b'RFAB', 4), (b'RFAS', 4), (b'TPMA', 4), (b'TDTV', 4),
+              (b'TCMA', 4), (b'TCML', 4), (b'SOSI', 8), (b'SIDS', 16),
+          ]
+          prefix_len = {0x0A: 1, 0x0B: 2, 0x0C: 4, 0x0E: 8}
+          for name, req_len in checks:
+              idx = aml.find(b'\x08' + name)
+              assert idx != -1, f'Missing Name {name} in compiled DSDT.aml!'
+              pfx = aml[idx + 5]
+              if pfx == 0x0D:
+                  nul = aml.find(b'\x00', idx + 6)
+                  avail = (nul - (idx + 6)) + 1
+              else:
+                  avail = prefix_len.get(pfx, 0)
+              print(f'  OK {name.decode()}: offset={idx} pfx=0x{pfx:02x} avail={avail} req={req_len}')
+              assert avail >= req_len, f'OVERFLOW on {name.decode()}: avail={avail} < req={req_len}!'
+
+          # Verify UFS0 is intact right after header
+          ufs_idx = aml.find(b'UFS0')
+          assert ufs_idx != -1, 'UFS0 missing from compiled DSDT.aml!'
+          print(f'Verified UFS0 at offset {ufs_idx}')
+
+          shutil.copy2(aml_path, 'Platform/LG/sdm845/AcpiTables/judyln/DSDT.aml')
+          print('Replaced Platform/LG/sdm845/AcpiTables/judyln/DSDT.aml successfully!')
+          PY
+
       - name: Build boot-judyln.img
         working-directory: edk2-msm
         run: |
@@ -31,8 +136,15 @@ jobs:
           ./build.sh --device judyln --toolchain "${{ inputs.toolchain || 'CLANG38' }}"
           ls -lh boot-judyln*.img
 
-      - name: Upload boot-judyln.img
-        uses: actions/upload-artifact@v4
-        with:
-          name: boot-judyln-uefi
-          path: edk2-msm/boot-judyln*.img
+      - name: Publish to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag || 'uefi-2026-dsdtfix' }}
+        run: |
+          gh release delete "$TAG" --yes || true
+          git tag -d "$TAG" || true
+          gh release create "$TAG" \
+            edk2-msm/boot-judyln.img \
+            edk2-msm/Platform/LG/sdm845/AcpiTables/judyln/DSDT.aml \
+            --title "LG G7 (judyln) UEFI - $TAG" \
+            --notes "Recompiled judyln DSDT.aml fixing MsPlatformDevicesLib UpdateNameAslCode AML header overflow"
