@@ -159,7 +159,10 @@ Device (TSC1)
                 ControllerInitiated, 0x005B8D80, ClockPolarityLow,
                 ClockPhaseFirst, "\\\\_SB.SPI6",
                 0x00, ResourceConsumer, , Exclusive,
-                )
+                RawDataBuffer (0x07)
+                {
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+                })
             GpioInt (Edge, ActiveLow, Exclusive, PullUp, 0x0000,
                 "\\\\_SB.GIO0", 0x00, ResourceConsumer, ,
                 )
