@@ -140,10 +140,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.release_tag || 'uefi-2026-dsdtfix' }}
+          REPO: ${{ github.repository }}
         run: |
-          gh release delete "$TAG" --yes || true
-          git tag -d "$TAG" || true
-          gh release create "$TAG" \
+          gh release delete "$TAG" -R "$REPO" --yes --cleanup-tag || true
+          gh release create "$TAG" -R "$REPO" --target main \
             edk2-msm/boot-judyln.img \
             edk2-msm/Platform/LG/sdm845/AcpiTables/judyln/DSDT.aml \
             --title "LG G7 (judyln) UEFI - $TAG" \
