@@ -9,8 +9,6 @@
 #pragma warning(disable: 4201 4214 4324)
 #include <ntddk.h>
 #include <wdf.h>
-#include <ntstrsafe.h>
-#define RESHUB_USE_HELPER_ROUTINES
 #include <reshub.h>
 #include <spb.h>
 #include <gpio.h>
@@ -360,6 +358,31 @@ static VOID Sw49410FlushDiag(_In_ PSW49410_CTX Ctx)
  * SPB-SPI Transport (Full-Duplex Read & Sync Write)
  * ========================================================================= */
 
+static VOID Sw49410BuildResHubPath(
+    _Out_writes_(BufChars) PWCHAR Buf,
+    _In_  ULONG BufChars,
+    _In_  LARGE_INTEGER ConnId,
+    _Out_ PUNICODE_STRING OutStr)
+{
+    static const WCHAR kPrefix[] = L"\\Device\\RESOURCE_HUB\\";
+    static const WCHAR kHex[] = L"0123456789abcdef";
+    ULONG prefixLen = (sizeof(kPrefix) / sizeof(WCHAR)) - 1U;
+    ULONG i;
+    ULONG hi = (ULONG)ConnId.HighPart;
+    ULONG lo = ConnId.LowPart;
+
+    UNREFERENCED_PARAMETER(BufChars);
+    RtlCopyMemory(Buf, kPrefix, prefixLen * sizeof(WCHAR));
+    for (i = 0; i < 8U; i++) {
+        Buf[prefixLen + i] = kHex[(hi >> (28U - i * 4U)) & 0xFU];
+        Buf[prefixLen + 8U + i] = kHex[(lo >> (28U - i * 4U)) & 0xFU];
+    }
+    Buf[prefixLen + 16U] = L'\0';
+    OutStr->Buffer = Buf;
+    OutStr->Length = (USHORT)((prefixLen + 16U) * sizeof(WCHAR));
+    OutStr->MaximumLength = (USHORT)((prefixLen + 17U) * sizeof(WCHAR));
+}
+
 static NTSTATUS Sw49410OpenConnTarget(
     _In_  WDFDEVICE Device,
     _In_  LARGE_INTEGER ConnId,
@@ -367,17 +390,13 @@ static NTSTATUS Sw49410OpenConnTarget(
     _Out_ WDFIOTARGET *OutTarget)
 {
     NTSTATUS status;
-    WCHAR pathBuf[RESOURCE_HUB_PATH_CHARS];
+    WCHAR pathBuf[64];
     UNICODE_STRING pathStr;
     WDFIOTARGET target = NULL;
     WDF_IO_TARGET_OPEN_PARAMS openParams;
 
     *OutTarget = NULL;
-    RtlInitEmptyUnicodeString(&pathStr, pathBuf, sizeof(pathBuf));
-    status = RESOURCE_HUB_CREATE_PATH_FROM_ID(&pathStr, ConnId.LowPart, ConnId.HighPart);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
+    Sw49410BuildResHubPath(pathBuf, RTL_NUMBER_OF(pathBuf), ConnId, &pathStr);
 
     status = WdfIoTargetCreate(Device, WDF_NO_OBJECT_ATTRIBUTES, &target);
     if (!NT_SUCCESS(status)) {
