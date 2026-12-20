@@ -1,0 +1,34 @@
+name: Publish Artifact to Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        required: true
+        default: '50625018266'
+      tag:
+        required: true
+        default: 'uefi-2026-base'
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifact inside GitHub runner
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p out
+          gh run download "${{ inputs.run_id }}" -R "${{ github.repository }}" -D out
+          ls -lhR out
+      - name: Create/update Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IMG=$(find out -name "boot-judyln*.img" | head -n 1)
+          gh release delete "${{ inputs.tag }}" -R "${{ github.repository }}" --yes || true
+          gh release create "${{ inputs.tag }}" "$IMG" -R "${{ github.repository }}" --title "${{ inputs.tag }}" --notes "Built from edk2-msm master (run ${{ inputs.run_id }})"
