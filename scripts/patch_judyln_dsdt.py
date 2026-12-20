@@ -1,0 +1,254 @@
+"""Patch LG G7 (judyln) DSDT.dsl:
+1. Fix MsPlatformDevicesLib UpdateNameAslCode AML header placeholder lengths
+2. Add Device (SPI6) (QCOM021E, _UID 6, 0x00894000, IRQ 0x027E, QGP0)
+3. Add \_SB.SPI6 PEP0 clock/BUSARB/TLMMGPIO (GPIO 85..88 func 1) entries to DFS1 & DFS2
+4. Update cust_touch.asl to bind TSC1 (LGSW1234) to \_SB.SPI6 (CS0, 6MHz, Mode 0) + GPIO 31 IRQ + GPIO 32 Reset
+5. Update cust_touch_resources.asl post-reset delay to 90ms
+6. Compile with iasl -ve and assert all fields + SPI6 + TSC1 + UFS0
+"""
+import glob
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+def find_matching_brace(s: str, open_pos: int) -> int:
+    depth = 0
+    for i in range(open_pos, len(s)):
+        if s[i] == "{":
+            depth += 1
+        elif s[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    raise RuntimeError("Unmatched brace")
+
+def make_spi6_pep(pkg_text: str) -> str:
+    s = pkg_text
+    for a, b in [
+        ('"\\\\_SB.SPI9"', '"\\\\_SB.SPI6"'),
+        ('"gcc_qupv3_wrap1_s0_clk"', '"gcc_qupv3_wrap0_s5_clk"'),
+        ('"gcc_qupv3_wrap_1_m_ahb_clk"', '"gcc_qupv3_wrap_0_m_ahb_clk"'),
+        ('"gcc_qupv3_wrap_1_s_ahb_clk"', '"gcc_qupv3_wrap_0_s_ahb_clk"'),
+        ('"gcc_qupv3_wrap1_core_2x_clk"', '"gcc_qupv3_wrap0_core_2x_clk"'),
+        ('"gcc_qupv3_wrap1_core_clk"', '"gcc_qupv3_wrap0_core_clk"'),
+        ('"ICBID_MASTER_BLSP_2"', '"ICBID_MASTER_BLSP_1"'),
+        ('"ICBID_SLAVE_BLSP_2"', '"ICBID_SLAVE_BLSP_1"'),
+    ]:
+        s = s.replace(a, b)
+    for old_p, new_p in [("0x41", "0x55"), ("0x42", "0x56"), ("0x43", "0x57"), ("0x44", "0x58")]:
+        s = re.sub(rf"{old_p}(\s*,\s*(?:One|Zero)\s*,\s*)0x02", rf"{new_p}\1One", s)
+    assert "0x55" in s and "0x58" in s and "gcc_qupv3_wrap0_s5_clk" in s, "SPI6 PEP substitution failed!"
+    return s
+
+def main():
+    edk2_dir = sys.argv[1] if len(sys.argv) > 1 else "edk2-msm"
+    work = os.path.join(edk2_dir, "Build_DSDT_judyln")
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work)
+
+    for src_dir in [
+        "Silicon/Qualcomm/sdm845/AcpiTables",
+        "Platform/LG/sdm845/AcpiTables",
+        "Platform/LG/sdm845/AcpiTables/judyln",
+    ]:
+        full = os.path.join(edk2_dir, src_dir)
+        for f in glob.glob(os.path.join(full, "*.asl")) + glob.glob(os.path.join(full, "*.dsl")):
+            shutil.copy2(f, work)
+
+    dsl_path = os.path.join(work, "DSDT.dsl")
+    dsl = open(dsl_path, encoding="utf-8", errors="replace").read()
+
+    # 1. Header placeholders
+    assert 'Name (SIDS, "SDM850")' in dsl, "SIDS not found"
+    dsl = dsl.replace('Name (SIDS, "SDM850")', 'Name (SIDS, "899800000000000")', 1)
+    dsl = dsl.replace("Name (SIDM, 0xfffffffff)", "Name (SIDM, 0xffff)", 1)
+    if "Name (PLST," not in dsl:
+        dsl = dsl.replace(
+            "Name (SOSN, 0xaaaaaaaabbbbbbbb)",
+            "Name (SOSN, 0xaaaaaaaabbbbbbbb)\n        Name (PLST, 0xffffffff)",
+            1,
+        )
+    if "Name (TPMA," not in dsl:
+        dsl = dsl.replace(
+            "Name (TCMA, 0xDEADBEEF)",
+            "Name (TPMA, 0x11111111)\n        Name (TDTV, 0x6654504D)\n        Name (TCMA, 0xDEADBEEF)",
+            1,
+        )
+    if "Name (SOSI," not in dsl:
+        dsl = dsl.replace(
+            "Name (TCML, 0xBEEFDEAD)",
+            "Name (TCML, 0xBEEFDEAD)\n        Name (SOSI, 0xdeadbeefffffffff)",
+            1,
+        )
+
+    # 2. Add Device (SPI6) right after Device (SPI9)
+    spi9_pos = dsl.find("Device (SPI9)")
+    assert spi9_pos != -1, "Device (SPI9) not found"
+    spi9_open = dsl.find("{", spi9_pos)
+    spi9_close = find_matching_brace(dsl, spi9_open)
+
+    spi6_dev = """
+
+        Device (SPI6)
+        {
+            Name (_HID, "QCOM021E")  // _HID: Hardware ID
+            Alias (PSUB, _SUB)
+            Name (_UID, 0x06)  // _UID: Unique ID
+            Name (_DEP, Package (0x02)  // _DEP: Dependencies
+            {
+                PEP0,
+                QGP0
+            })
+            Name (_CCA, Zero)  // _CCA: Cache Coherency Attribute
+            Method (_CRS, 0, NotSerialized)  // _CRS: Current Resource Settings
+            {
+                Name (RBUF, ResourceTemplate ()
+                {
+                    Memory32Fixed (ReadWrite,
+                        0x00894000,         // Address Base
+                        0x00004000,         // Address Length
+                        )
+                    Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive, ,, )
+                    {
+                        0x0000027E,
+                    }
+                })
+                Return (RBUF) /* \\_SB_.SPI6._CRS.RBUF */
+            }
+        }"""
+    dsl = dsl[: spi9_close + 1] + spi6_dev + dsl[spi9_close + 1 :]
+
+    # 3. Clone SPI9 PEP0 entry to SPI6 in both DFS1 and DFS2
+    for dfs_name in ("DFS1", "DFS2"):
+        hdr = f"Name ({dfs_name}, Package (0x01)"
+        pos = dsl.find(hdr)
+        assert pos != -1, f"{hdr} not found"
+        outer_open = dsl.find("{", pos)
+        inner_pkg_start = dsl.find("Package (", outer_open + 1)
+        inner_open = dsl.find("{", inner_pkg_start)
+        inner_close = find_matching_brace(dsl, inner_open)
+        spi9_pkg = dsl[inner_pkg_start : inner_close + 1]
+        spi6_pkg = make_spi6_pep(spi9_pkg)
+        dsl = dsl[: inner_close + 1] + ",\n                " + spi6_pkg + dsl[inner_close + 1 :]
+        dsl = dsl[:pos] + f"Name ({dfs_name}, Package (0x02)" + dsl[pos + len(hdr) :]
+        print(f"Added \\_SB.SPI6 PEP0 entry to {dfs_name}")
+
+    open(dsl_path, "w", encoding="utf-8").write(dsl)
+
+    # 4. Update cust_touch.asl for SW49410 on SPI6 (CS0, 6MHz, Mode 0) + GPIO 31 IRQ + GPIO 32 Reset
+    cust_touch = """//
+// LG G7 ThinQ (judyln) SiliconWorks SW49410 SPI Touchscreen
+//
+Device (TSC1)
+{
+    Name (_HID, "LGSW1234")
+    Alias (\\_SB.PSUB, _SUB)
+    Name (_DEP, Package (0x03)
+    {
+        \\_SB.GIO0,
+        \\_SB.SPI6,
+        \\_SB.PEP0
+    })
+    Method (_CRS, 0, NotSerialized)
+    {
+        Name (RBUF, ResourceTemplate ()
+        {
+            SpiSerialBusV2 (0x0000, PolarityLow, FourWireMode, 0x08,
+                ControllerInitiated, 0x005B8D80, ClockPolarityLow,
+                ClockPhaseFirst, "\\\\_SB.SPI6",
+                0x00, ResourceConsumer, , Exclusive,
+                )
+            GpioInt (Edge, ActiveLow, Exclusive, PullUp, 0x0000,
+                "\\\\_SB.GIO0", 0x00, ResourceConsumer, ,
+                )
+                {
+                    0x001F
+                }
+            GpioIo (Exclusive, PullNone, 0x0000, 0x0000, IoRestrictionOutputOnly,
+                "\\\\_SB.GIO0", 0x00, ResourceConsumer, ,
+                )
+                {
+                    0x0020
+                }
+        })
+        Return (RBUF)
+    }
+
+    Name (PGID, Buffer (0x0A)
+    {
+        "\\\\_SB.TSC1"
+    })
+    Name (DBUF, Buffer (DBFL){})
+    CreateByteField (DBUF, Zero, STAT)
+    CreateByteField (DBUF, 0x02, DVAL)
+    CreateField (DBUF, 0x18, 0xA0, DEID)
+    Method (_S1D, 0, NotSerialized) { Return (0x03) }
+    Method (_S2D, 0, NotSerialized) { Return (0x03) }
+    Method (_S3D, 0, NotSerialized) { Return (0x03) }
+    Method (_PS0, 0, NotSerialized)
+    {
+        DEID = Buffer (ESNL){}
+        DVAL = Zero
+        DEID = PGID
+        If (\\_SB.ABD.AVBL)
+        {
+            \\_SB.PEP0.FLD0 = DBUF
+        }
+    }
+    Method (_PS3, 0, NotSerialized)
+    {
+        DEID = Buffer (ESNL){}
+        DVAL = 0x03
+        DEID = PGID
+        If (\\_SB.ABD.AVBL)
+        {
+            \\_SB.PEP0.FLD0 = DBUF
+        }
+    }
+}
+"""
+    open(os.path.join(work, "cust_touch.asl"), "w", encoding="utf-8").write(cust_touch)
+
+    # 5. Bump post-reset delay in cust_touch_resources.asl to 90ms
+    ctr_path = os.path.join(work, "cust_touch_resources.asl")
+    ctr = open(ctr_path, encoding="utf-8", errors="replace").read()
+    ctr = ctr.replace("20000,  // 200 Milsec delay", "90000,  // 90ms SW49410 reset delay")
+    open(ctr_path, "w", encoding="utf-8").write(ctr)
+
+    # 6. Compile with iasl
+    res = subprocess.run(["iasl", "-ve", "DSDT.dsl"], cwd=work, capture_output=True, text=True)
+    print(res.stdout[-3000:])
+    print(res.stderr[-2000:])
+    if res.returncode != 0:
+        raise SystemExit(res.returncode)
+
+    aml_path = os.path.join(work, "DSDT.aml")
+    aml = open(aml_path, "rb").read()
+    print(f"Compiled DSDT.aml size: {len(aml)} bytes")
+
+    checks = [
+        (b"SOID", 4), (b"SIDV", 4), (b"SVMJ", 2), (b"SVMI", 2),
+        (b"SDFE", 2), (b"SIDM", 2), (b"SOSN", 8), (b"PLST", 4),
+        (b"RMTB", 4), (b"RMTX", 4), (b"RFMB", 4), (b"RFMS", 4),
+        (b"RFAB", 4), (b"RFAS", 4), (b"TPMA", 4), (b"TDTV", 4),
+        (b"TCMA", 4), (b"TCML", 4), (b"SOSI", 8), (b"SIDS", 16),
+    ]
+    prefix_len = {0x0A: 1, 0x0B: 2, 0x0C: 4, 0x0E: 8}
+    for name, req_len in checks:
+        idx = aml.find(b"\x08" + name)
+        assert idx != -1, f"Missing Name {name}"
+        pfx = aml[idx + 5]
+        avail = (aml.find(b"\x00", idx + 6) - (idx + 6) + 1) if pfx == 0x0D else prefix_len.get(pfx, 0)
+        assert avail >= req_len, f"OVERFLOW on {name.decode()}: avail={avail} < req={req_len}"
+    for tok in (b"UFS0", b"SPI6", b"LGSW1234", b"gcc_qupv3_wrap0_s5_clk"):
+        assert tok in aml, f"Missing {tok} in compiled DSDT.aml!"
+    print("ALL ASSERTIONS PASSED!")
+
+    dst = os.path.join(edk2_dir, "Platform/LG/sdm845/AcpiTables/judyln/DSDT.aml")
+    shutil.copy2(aml_path, dst)
+    print(f"Copied compiled DSDT.aml -> {dst}")
+
+if __name__ == "__main__":
+    main()
