@@ -1,0 +1,38 @@
+name: Build LG G7 (judyln) UEFI
+
+on:
+  workflow_dispatch:
+    inputs:
+      toolchain:
+        description: 'EDK2 toolchain (CLANG38 or GCC5)'
+        required: false
+        default: 'CLANG38'
+
+jobs:
+  build-uefi:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential uuid-dev clang llvm lld iasl nasm \
+            gcc-aarch64-linux-gnu abootimg python3-pil python3-git \
+            gettext git libsdl2-2.0-0 libsdl2-dev device-tree-compiler
+
+      - name: Clone edk2-msm
+        run: |
+          git clone --depth 1 https://github.com/edk2-porting/edk2-msm.git edk2-msm
+
+      - name: Build boot-judyln.img
+        working-directory: edk2-msm
+        run: |
+          chmod +x build.sh
+          ./build.sh --device judyln --toolchain "${{ inputs.toolchain || 'CLANG38' }}"
+          ls -lh boot-judyln*.img
+
+      - name: Upload boot-judyln.img
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-judyln-uefi
+          path: edk2-msm/boot-judyln*.img
