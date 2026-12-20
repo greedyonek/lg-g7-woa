@@ -1,0 +1,50 @@
+name: Build SW49410 ARM64 Touch Driver
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'GitHub Release tag'
+        required: false
+        default: 'touch-sw49410-v1'
+
+permissions:
+  contents: write
+
+jobs:
+  build-driver:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache WDK NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\wdk-26100
+          key: wdk-10.0.26100.6584-v1
+
+      - name: Build, verify, and test-sign sw49410_touch.sys (ARM64)
+        env:
+          WDK_ROOT: ${{ runner.temp }}\wdk-26100
+        run: python drivers/sw49410/build_sw49410.py
+
+      - name: Publish driver package to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag || 'touch-sw49410-v1' }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release delete "$env:TAG" -R "$env:REPO" --yes --cleanup-tag 2>$null; $LASTEXITCODE = 0
+          gh release create "$env:TAG" -R "$env:REPO" --target main `
+            drivers/sw49410/out/pkg/sw49410_touch.sys `
+            drivers/sw49410/out/pkg/sw49410_touch.inf `
+            drivers/sw49410/out/pkg/sw49410_touch.cat `
+            drivers/sw49410/out/pkg/sw49410_test.cer `
+            --title "LG G7 SW49410 ARM64 Touch Driver - $env:TAG" `
+            --notes "KMDF 1.33 SPB-SPI + VHF 10-point touchscreen driver for LG G7 (judyln) ACPI\LGSW1234"
