@@ -404,7 +404,9 @@ static NTSTATUS Sw49410OpenConnTarget(
     }
 
     WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&openParams, &pathStr, DesiredAccess);
-    openParams.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    openParams.ShareAccess = 0;
+    openParams.CreateDisposition = FILE_OPEN;
+    openParams.FileAttributes = FILE_ATTRIBUTE_NORMAL;
 
     status = WdfIoTargetOpen(target, &openParams);
     if (!NT_SUCCESS(status)) {
@@ -893,9 +895,11 @@ static NTSTATUS Sw49410EvtD0Entry(
             WdfWaitLockRelease(ctx->IoLock);
             return status;
         }
+        ctx->DiagStage = 6;
     }
 
     if (ctx->HasResetGpio && ctx->ResetGpioTarget == NULL) {
+        ctx->DiagStage = 7;
         (VOID)Sw49410OpenConnTarget(Device, ctx->ResetGpioConnId, GENERIC_WRITE, &ctx->ResetGpioTarget);
     }
 
