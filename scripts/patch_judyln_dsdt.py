@@ -2,9 +2,10 @@
 1. Fix MsPlatformDevicesLib UpdateNameAslCode AML header placeholder lengths
 2. Add Device (SPI6) (QCOM021E, _UID 6, 0x00894000, IRQ 0x027E, QGP0)
 3. Add \_SB.SPI6 PEP0 clock/BUSARB/TLMMGPIO (GPIO 85..88 func 1) entries to DFS1 & DFS2
-4. Update cust_touch.asl to bind TSC1 (LGSW1234) to \_SB.SPI6 (CS0, 6MHz, Mode 0) + GPIO 31 IRQ + GPIO 32 Reset
-5. Update cust_touch_resources.asl post-reset delay to 90ms
-6. Compile with iasl -ve and assert all fields + SPI6 + TSC1 + UFS0
+4. Fix Device (AUDD): SpiSerialBusV2 -> SpiSerialBus (v1 for qcspi850.sys) + CHLD QCOM0277/QCOM0262
+5. Update cust_touch.asl to bind TSC1 (LGSW1234) to \_SB.SPI6 (CS0, 6MHz, Mode 0) + GPIO 31 IRQ + GPIO 32 Reset
+6. Update cust_touch_resources.asl post-reset delay to 90ms
+7. Compile with iasl -ve and assert all fields + SPI6 + SPI9/AUDD + TSC1 + UFS0
 """
 import glob
 import os
@@ -135,6 +136,34 @@ def main():
         dsl = dsl[:pos] + f"Name ({dfs_name}, Package (0x02)" + dsl[pos + len(hdr) :]
         print(f"Added \\_SB.SPI6 PEP0 entry to {dfs_name}")
 
+    # 3b. Fix Device (AUDD) for Qualcomm SDM845 Audio drivers:
+    # - Replace SpiSerialBusV2 (RevId=2, rejected by qcspi850.sys) with SpiSerialBus (RevId=1) on \_SB.SPI9
+    # - Replace Samsung CHLD IDs (SAMM0803/SAMM0801) with Qualcomm IDs (QCOM0277/QCOM0262)
+    audd_pos = dsl.find("Device (AUDD)")
+    assert audd_pos != -1, "Device (AUDD) not found"
+    audd_open = dsl.find("{", audd_pos)
+    audd_close = find_matching_brace(dsl, audd_open)
+    audd_blk = dsl[audd_pos : audd_close + 1]
+    assert "SpiSerialBusV2" in audd_blk and '"\\\\_SB.SPI9"' in audd_blk, "AUDD SpiSerialBusV2 on SPI9 not found"
+    assert '"AUDD\\\\SAMM0803"' in audd_blk and '"AUDD\\\\SAMM0801"' in audd_blk, "AUDD SAMM0803/SAMM0801 not found"
+    audd_new = re.sub(
+        r'SpiSerialBusV2\s*\(\s*0x0000,\s*PolarityLow,\s*FourWireMode,\s*0x08,\s*'
+        r'ControllerInitiated,\s*0x016E3600,\s*ClockPolarityLow,\s*'
+        r'ClockPhaseFirst,\s*"\\\\_SB\.SPI9",\s*'
+        r'0x00,\s*ResourceConsumer,\s*,\s*Exclusive,',
+        'SpiSerialBus (0x0000, PolarityLow, FourWireMode, 0x08,\n'
+        '                                    ControllerInitiated, 0x016E3600, ClockPolarityLow,\n'
+        '                                    ClockPhaseFirst, "\\\\_SB.SPI9",\n'
+        '                                    0x00, ResourceConsumer, ,',
+        audd_blk,
+        count=1,
+    )
+    assert audd_new != audd_blk, "Failed to replace AUDD SpiSerialBusV2!"
+    audd_new = audd_new.replace('"AUDD\\\\SAMM0803"', '"AUDD\\\\QCOM0277"')
+    audd_new = audd_new.replace('"AUDD\\\\SAMM0801"', '"AUDD\\\\QCOM0262"')
+    dsl = dsl[:audd_pos] + audd_new + dsl[audd_close + 1 :]
+    print("Patched Device (AUDD): SpiSerialBus v1 on SPI9 + AUDD\\QCOM0277 & AUDD\\QCOM0262")
+
     open(dsl_path, "w", encoding="utf-8").write(dsl)
 
     # 4. Update cust_touch.asl for SW49410 on SPI6 (CS0, 6MHz, Mode 0) + GPIO 31 IRQ + GPIO 32 Reset
@@ -245,19 +274,20 @@ Device (TSC1)
         pfx = aml[idx + 5]
         avail = (aml.find(b"\x00", idx + 6) - (idx + 6) + 1) if pfx == 0x0D else prefix_len.get(pfx, 0)
         assert avail >= req_len, f"OVERFLOW on {name.decode()}: avail={avail} < req={req_len}"
-    for tok in (b"UFS0", b"SPI6", b"LGSW1234", b"gcc_qupv3_wrap0_s5_clk"):
+    for tok in (b"UFS0", b"SPI6", b"LGSW1234", b"gcc_qupv3_wrap0_s5_clk", b"AUDD\\QCOM0277", b"AUDD\\QCOM0262"):
         assert tok in aml, f"Missing {tok} in compiled DSDT.aml!"
-    # Verify TSC1 SpiSerialBus descriptor has RevisionId == 0x01 (required by qcspi850.sys parse_connection!)
-    spi6_pos = aml.rfind(b"\\_SB.SPI6\x00")
-    assert spi6_pos != -1, "Missing \\_SB.SPI6 resource source string in DSDT.aml"
-    chunk = aml[spi6_pos - 36 : spi6_pos + 12]
-    tag_off = chunk.find(b"\x8e")
-    assert tag_off != -1, f"Missing 0x8E SpiSerialBus tag before \\_SB.SPI6: {chunk.hex()}"
-    d = chunk[tag_off:]
-    rev_id, res_idx, bus_type, type_rev = d[3], d[4], d[5], d[9]
-    type_data_len = d[10] | (d[11] << 8)
-    print(f"TSC1 SpiSerialBus: Tag=0x{d[0]:02x} RevId=0x{rev_id:02x} ResSrcIdx=0x{res_idx:02x} BusType=0x{bus_type:02x} TypeRev=0x{type_rev:02x} TypeDataLen=0x{type_data_len:04x}")
-    assert (rev_id, res_idx, bus_type, type_rev, type_data_len) == (1, 0, 2, 1, 16), "SpiSerialBus descriptor mismatch for qcspi850!"
+    # Verify both TSC1 (\_SB.SPI6) and AUDD (\_SB.SPI9) SpiSerialBus descriptors have RevisionId == 0x01
+    for label, target in (("TSC1", b"\\_SB.SPI6\x00"), ("AUDD", b"\\_SB.SPI9\x00")):
+        pos = aml.rfind(target)
+        assert pos != -1, f"Missing {target!r} resource source string in DSDT.aml"
+        chunk = aml[pos - 36 : pos + 12]
+        tag_off = chunk.find(b"\x8e")
+        assert tag_off != -1, f"Missing 0x8E SpiSerialBus tag before {target!r}: {chunk.hex()}"
+        d = chunk[tag_off:]
+        rev_id, res_idx, bus_type, type_rev = d[3], d[4], d[5], d[9]
+        type_data_len = d[10] | (d[11] << 8)
+        print(f"{label} SpiSerialBus: Tag=0x{d[0]:02x} RevId=0x{rev_id:02x} ResSrcIdx=0x{res_idx:02x} BusType=0x{bus_type:02x} TypeRev=0x{type_rev:02x} TypeDataLen=0x{type_data_len:04x}")
+        assert (rev_id, res_idx, bus_type, type_rev, type_data_len) == (1, 0, 2, 1, 16), f"{label} SpiSerialBus descriptor mismatch for qcspi850!"
     print("ALL ASSERTIONS PASSED!")
 
     dst = os.path.join(edk2_dir, "Platform/LG/sdm845/AcpiTables/judyln/DSDT.aml")
