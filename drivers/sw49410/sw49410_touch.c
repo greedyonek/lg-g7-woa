@@ -61,6 +61,13 @@
 #define SW49410_SPI_HDR_WRITE       2U
 #define SW49410_SPI_BUF_SIZE        256U
 #define SW49410_SPB_TIMEOUT_MS      1000U
+#define SW49410_WATCHDOG_PERIOD_MS  2000U
+#define SW49410_WAKE_DELAY_MS       350U
+
+/* GUID_CONSOLE_DISPLAY_STATE {6fe69556-704a-47a0-8f24-c28d936fda47} */
+static const GUID g_GuidConsoleDisplayState = {
+    0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
+};
 
 #pragma pack(push, 1)
 typedef struct _SW49410_TOUCH_DATA {
@@ -263,6 +270,9 @@ typedef struct _SW49410_CTX {
     WDFDEVICE       Device;
     WDFINTERRUPT    Interrupt;
     WDFWAITLOCK     IoLock;
+    WDFTIMER        WatchdogTimer;
+    WDFWORKITEM     RecoveryWorkItem;
+    PVOID           DisplayNotifyHandle;
     VHFHANDLE       VhfHandle;
     BOOLEAN         VhfStarted;
 
@@ -275,6 +285,9 @@ typedef struct _SW49410_CTX {
     WDFIOTARGET     ResetGpioTarget;
 
     volatile LONG   Ready;
+    volatile LONG   DisplayOn;
+    volatile LONG   NeedsReinit;
+    volatile LONG   LastIrqTickMs;
 
     UCHAR           SpiTxBuf[SW49410_SPI_BUF_SIZE];
     UCHAR           SpiRxBuf[SW49410_SPI_BUF_SIZE];
@@ -292,6 +305,8 @@ typedef struct _SW49410_CTX {
     ULONG           IrqCount;
     ULONG           ReportCount;
     ULONG           SpiErrCount;
+    ULONG           ReinitCount;
+    ULONG           DisplayEventCount;
     ULONG           LastTcStatus;
     ULONG           LastTouchCnt;
     ULONG           LastX;
@@ -345,6 +360,8 @@ static VOID Sw49410FlushDiag(_In_ PSW49410_CTX Ctx)
         Sw49410WriteDiagUlong(diagKey, L"IrqCount",     Ctx->IrqCount);
         Sw49410WriteDiagUlong(diagKey, L"ReportCount",  Ctx->ReportCount);
         Sw49410WriteDiagUlong(diagKey, L"SpiErrCount",  Ctx->SpiErrCount);
+        Sw49410WriteDiagUlong(diagKey, L"ReinitCount",  Ctx->ReinitCount);
+        Sw49410WriteDiagUlong(diagKey, L"DisplayEvents", Ctx->DisplayEventCount);
         Sw49410WriteDiagUlong(diagKey, L"LastTcStatus", Ctx->LastTcStatus);
         Sw49410WriteDiagUlong(diagKey, L"LastTouchCnt", Ctx->LastTouchCnt);
         Sw49410WriteDiagUlong(diagKey, L"LastX",        Ctx->LastX);
@@ -746,6 +763,243 @@ static VOID Sw49410ProcessTouchPacket(_In_ PSW49410_CTX Ctx, _In_ const SW49410_
     }
 }
 
+static LONG Sw49410GetTimeMs(VOID)
+{
+    ULONGLONG t100ns = KeQueryInterruptTime();
+    return (LONG)((t100ns / 10000ULL) & 0x7FFFFFFFULL);
+}
+
+static VOID Sw49410ReleaseAllSlots(_In_ PSW49410_CTX Ctx)
+{
+    ULONG i;
+    UCHAR outCnt = 0;
+    LARGE_INTEGER tickCount;
+    ULONG timeInc;
+    ULONGLONG scanTime100us;
+    HID_XFER_PACKET pkt;
+
+    RtlZeroMemory(&Ctx->InputReport, sizeof(Ctx->InputReport));
+    Ctx->InputReport.ReportId = REPORTID_MTOUCH;
+
+    for (i = 0; i < SW49410_MAX_FINGERS; i++) {
+        if (Ctx->Slots[i].Active) {
+            HID_TOUCH_CONTACT *c = &Ctx->InputReport.Contacts[outCnt];
+            Ctx->Slots[i].Active = FALSE;
+            c->Flags = 0x00U;
+            c->ContactId = (UCHAR)i;
+            c->X = Ctx->Slots[i].X;
+            c->Y = Ctx->Slots[i].Y;
+            outCnt++;
+        }
+    }
+
+    if (outCnt == 0 || !Ctx->VhfStarted || Ctx->VhfHandle == NULL) {
+        return;
+    }
+
+    KeQueryTickCount(&tickCount);
+    timeInc = KeQueryTimeIncrement();
+    scanTime100us = ((ULONGLONG)tickCount.QuadPart * (ULONGLONG)timeInc) / 1000ULL;
+    Ctx->InputReport.ScanTime = (USHORT)(scanTime100us & 0xFFFFU);
+    Ctx->InputReport.ContactCount = outCnt;
+
+    pkt.reportBuffer = (PUCHAR)&Ctx->InputReport;
+    pkt.reportBufferLen = sizeof(Ctx->InputReport);
+    pkt.reportId = REPORTID_MTOUCH;
+    if (NT_SUCCESS(VhfReadReportSubmit(Ctx->VhfHandle, &pkt))) {
+        Ctx->ReportCount++;
+    }
+}
+
+static NTSTATUS Sw49410EnableScanning(_In_ PSW49410_CTX Ctx)
+{
+    NTSTATUS status;
+    SW49410_TOUCH_INFO dummyInfo;
+    ULONG i;
+
+    status = Sw49410WriteU32(Ctx, REG_TC_DEVICE_CTL, 1U);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    status = Sw49410WriteU32(Ctx, REG_TC_INTERRUPT_CTL, 1U);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    Sw49410SleepMs(30);
+    status = Sw49410WriteU32(Ctx, REG_TC_DRIVING_CTL, SW49410_DRIVING_U3);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    /* Drain any pending latched interrupt status so edge IRQ re-arms cleanly */
+    for (i = 0; i < 2U; i++) {
+        RtlZeroMemory(&dummyInfo, sizeof(dummyInfo));
+        if (NT_SUCCESS(Sw49410SpiRead(Ctx, REG_TC_IC_STATUS, &dummyInfo, sizeof(dummyInfo)))) {
+            Ctx->LastTcStatus = dummyInfo.TcStatus;
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS Sw49410WakeReinit(_In_ PSW49410_CTX Ctx)
+{
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    ULONG attempt;
+    ULONG ver = 0;
+    ULONG drvCtl = 0;
+
+    Sw49410ReleaseAllSlots(Ctx);
+
+    for (attempt = 0; attempt < 6U; attempt++) {
+        if (InterlockedCompareExchange(&Ctx->DisplayOn, 0, 0) == 0 ||
+            InterlockedCompareExchange(&Ctx->Ready, 0, 0) == 0) {
+            return STATUS_CANCELLED;
+        }
+
+        ver = 0;
+        status = Sw49410SpiRead(Ctx, REG_TC_VERSION, &ver, sizeof(ver));
+        if (!NT_SUCCESS(status) || ver == 0x00000000U || ver == 0xFFFFFFFFU) {
+            /* Wait for MIPI DSI panel power-up; only pulse reset on later retries */
+            if (attempt == 3U) {
+                Sw49410PulseResetGpio(Ctx);
+            } else {
+                Sw49410SleepMs(200);
+            }
+            continue;
+        }
+
+        Ctx->IcVersion = ver;
+        status = Sw49410EnableScanning(Ctx);
+        if (!NT_SUCCESS(status)) {
+            Sw49410SleepMs(150);
+            continue;
+        }
+
+        drvCtl = 0;
+        if (NT_SUCCESS(Sw49410SpiRead(Ctx, REG_TC_DRIVING_CTL, &drvCtl, sizeof(drvCtl))) &&
+            (drvCtl & 0x01FFU) == SW49410_DRIVING_U3) {
+            Ctx->ReinitCount++;
+            Ctx->DiagLastStatus = STATUS_SUCCESS;
+            Sw49410FlushDiag(Ctx);
+            return STATUS_SUCCESS;
+        }
+
+        Sw49410SleepMs(200);
+    }
+
+    Ctx->DiagLastStatus = status;
+    Sw49410FlushDiag(Ctx);
+    return status;
+}
+
+static VOID Sw49410EvtWatchdogTimer(_In_ WDFTIMER Timer)
+{
+    WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
+    PSW49410_CTX ctx = Sw49410GetContext(device);
+
+    if (InterlockedCompareExchange(&ctx->Ready, 0, 0) != 0 &&
+        InterlockedCompareExchange(&ctx->DisplayOn, 0, 0) != 0 &&
+        ctx->RecoveryWorkItem != NULL) {
+        WdfWorkItemEnqueue(ctx->RecoveryWorkItem);
+    }
+}
+
+static VOID Sw49410EvtRecoveryWorkItem(_In_ WDFWORKITEM WorkItem)
+{
+    WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
+    PSW49410_CTX ctx = Sw49410GetContext(device);
+    LONG needReinit;
+    LONG nowMs;
+    LONG lastIrqMs;
+    ULONG drvCtl = 0;
+    ULONG devCtl = 0;
+    NTSTATUS st1;
+    NTSTATUS st2;
+
+    if (InterlockedCompareExchange(&ctx->Ready, 0, 0) == 0 ||
+        InterlockedCompareExchange(&ctx->DisplayOn, 0, 0) == 0) {
+        return;
+    }
+
+    WdfWaitLockAcquire(ctx->IoLock, NULL);
+
+    if (ctx->SpbTarget == NULL ||
+        InterlockedCompareExchange(&ctx->Ready, 0, 0) == 0 ||
+        InterlockedCompareExchange(&ctx->DisplayOn, 0, 0) == 0) {
+        WdfWaitLockRelease(ctx->IoLock);
+        return;
+    }
+
+    needReinit = InterlockedExchange(&ctx->NeedsReinit, 0);
+    if (needReinit != 0) {
+        (VOID)Sw49410WakeReinit(ctx);
+        WdfWaitLockRelease(ctx->IoLock);
+        return;
+    }
+
+    /* Idle health check: skip if touch IRQ fired within the last 1.5s */
+    nowMs = Sw49410GetTimeMs();
+    lastIrqMs = InterlockedCompareExchange(&ctx->LastIrqTickMs, 0, 0);
+    if ((ULONG)(nowMs - lastIrqMs) < 1500U) {
+        WdfWaitLockRelease(ctx->IoLock);
+        return;
+    }
+
+    st1 = Sw49410SpiRead(ctx, REG_TC_DRIVING_CTL, &drvCtl, sizeof(drvCtl));
+    st2 = Sw49410SpiRead(ctx, REG_TC_DEVICE_CTL, &devCtl, sizeof(devCtl));
+    if (!NT_SUCCESS(st1) || !NT_SUCCESS(st2) ||
+        (drvCtl & 0x01FFU) != SW49410_DRIVING_U3 ||
+        (devCtl & 0x01U) == 0U) {
+        (VOID)Sw49410WakeReinit(ctx);
+    }
+
+    WdfWaitLockRelease(ctx->IoLock);
+}
+
+static NTSTATUS Sw49410DisplayPowerCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context)
+{
+    PSW49410_CTX ctx = (PSW49410_CTX)Context;
+    ULONG state;
+
+    if (ctx == NULL || Value == NULL || ValueLength < sizeof(ULONG) || SettingGuid == NULL) {
+        return STATUS_SUCCESS;
+    }
+
+    if (!IsEqualGUID(SettingGuid, &g_GuidConsoleDisplayState)) {
+        return STATUS_SUCCESS;
+    }
+
+    state = *(const ULONG *)Value;
+    ctx->DisplayEventCount++;
+
+    if (state == 0U) {
+        /* Display turned OFF */
+        InterlockedExchange(&ctx->DisplayOn, 0);
+        if (ctx->WatchdogTimer != NULL) {
+            (VOID)WdfTimerStop(ctx->WatchdogTimer, FALSE);
+        }
+        WdfWaitLockAcquire(ctx->IoLock, NULL);
+        Sw49410ReleaseAllSlots(ctx);
+        WdfWaitLockRelease(ctx->IoLock);
+    } else {
+        /* Display turned ON / dimmed -> schedule post-DSI-init touch recovery */
+        InterlockedExchange(&ctx->DisplayOn, 1);
+        InterlockedExchange(&ctx->NeedsReinit, 1);
+        if (ctx->WatchdogTimer != NULL && InterlockedCompareExchange(&ctx->Ready, 0, 0) != 0) {
+            (VOID)WdfTimerStart(ctx->WatchdogTimer, WDF_REL_TIMEOUT_IN_MS(SW49410_WAKE_DELAY_MS));
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
 /* =========================================================================
  * Passive-Level GPIO 31 Interrupt Handler
  * ========================================================================= */
@@ -770,6 +1024,7 @@ static BOOLEAN Sw49410EvtInterruptIsr(
     WdfWaitLockAcquire(ctx->IoLock, NULL);
 
     ctx->IrqCount++;
+    InterlockedExchange(&ctx->LastIrqTickMs, Sw49410GetTimeMs());
     RtlZeroMemory(&info, sizeof(info));
     status = Sw49410SpiRead(ctx, REG_TC_IC_STATUS, &info, sizeof(info));
     if (NT_SUCCESS(status)) {
@@ -779,6 +1034,14 @@ static BOOLEAN Sw49410EvtInterruptIsr(
 
         if (intrType == INTR_TYPE_REPORT_PACKET && wakeupType == 0U) {
             Sw49410ProcessTouchPacket(ctx, &info);
+        } else if (intrType == INTR_TYPE_BOOT_UP_DONE ||
+                   intrType == INTR_TYPE_INIT_COMPLETE ||
+                   intrType == INTR_TYPE_ABNORMAL_ERROR) {
+            /* Panel/IC reset occurred -> re-enable U3 scanning immediately */
+            if (InterlockedCompareExchange(&ctx->DisplayOn, 0, 0) != 0) {
+                (VOID)Sw49410EnableScanning(ctx);
+                ctx->ReinitCount++;
+            }
         }
     }
 
@@ -841,6 +1104,16 @@ static NTSTATUS Sw49410EvtPrepareHardware(
         return STATUS_RESOURCE_TYPE_NOT_FOUND;
     }
 
+    InterlockedExchange(&ctx->DisplayOn, 1);
+    if (ctx->DisplayNotifyHandle == NULL) {
+        (VOID)PoRegisterPowerSettingCallback(
+            WdfDeviceWdmGetDeviceObject(Device),
+            &g_GuidConsoleDisplayState,
+            Sw49410DisplayPowerCallback,
+            ctx,
+            &ctx->DisplayNotifyHandle);
+    }
+
     Sw49410FlushDiag(ctx);
     return STATUS_SUCCESS;
 }
@@ -853,6 +1126,20 @@ static NTSTATUS Sw49410EvtReleaseHardware(
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     InterlockedExchange(&ctx->Ready, 0);
+    InterlockedExchange(&ctx->DisplayOn, 0);
+
+    if (ctx->DisplayNotifyHandle != NULL) {
+        (VOID)PoUnregisterPowerSettingCallback(ctx->DisplayNotifyHandle);
+        ctx->DisplayNotifyHandle = NULL;
+    }
+
+    if (ctx->WatchdogTimer != NULL) {
+        (VOID)WdfTimerStop(ctx->WatchdogTimer, TRUE);
+    }
+
+    if (ctx->RecoveryWorkItem != NULL) {
+        WdfWorkItemFlush(ctx->RecoveryWorkItem);
+    }
 
     if (ctx->VhfHandle != NULL) {
         VhfDelete(ctx->VhfHandle, TRUE);
@@ -882,8 +1169,6 @@ static NTSTATUS Sw49410EvtD0Entry(
     PSW49410_CTX ctx = Sw49410GetContext(Device);
     NTSTATUS status;
 
-    UNREFERENCED_PARAMETER(PreviousState);
-
     WdfWaitLockAcquire(ctx->IoLock, NULL);
 
     if (ctx->SpbTarget == NULL) {
@@ -905,10 +1190,19 @@ static NTSTATUS Sw49410EvtD0Entry(
 
     RtlZeroMemory(ctx->Slots, sizeof(ctx->Slots));
 
+    /* On resume from sleep/Dx, give the MIPI DSI panel time to finish power-up */
+    if (PreviousState != WdfPowerDeviceD3Final) {
+        Sw49410SleepMs(250);
+    }
+
     status = Sw49410HardwareInit(ctx);
     if (!NT_SUCCESS(status)) {
-        WdfWaitLockRelease(ctx->IoLock);
-        return status;
+        if (PreviousState == WdfPowerDeviceD3Final) {
+            WdfWaitLockRelease(ctx->IoLock);
+            return status;
+        }
+        /* Don't fail D0 resume permanently; let display-wake recovery retry */
+        InterlockedExchange(&ctx->NeedsReinit, 1);
     }
 
     if (ctx->VhfHandle != NULL && !ctx->VhfStarted) {
@@ -923,10 +1217,15 @@ static NTSTATUS Sw49410EvtD0Entry(
         ctx->VhfStarted = TRUE;
     }
 
+    InterlockedExchange(&ctx->DisplayOn, 1);
     InterlockedExchange(&ctx->Ready, 1);
     ctx->DiagStage = 100;
     ctx->DiagLastStatus = STATUS_SUCCESS;
     Sw49410FlushDiag(ctx);
+
+    if (ctx->WatchdogTimer != NULL) {
+        (VOID)WdfTimerStart(ctx->WatchdogTimer, WDF_REL_TIMEOUT_IN_MS(SW49410_WATCHDOG_PERIOD_MS));
+    }
 
     WdfWaitLockRelease(ctx->IoLock);
     return STATUS_SUCCESS;
@@ -940,6 +1239,12 @@ static NTSTATUS Sw49410EvtD0Exit(
     UNREFERENCED_PARAMETER(TargetState);
 
     InterlockedExchange(&ctx->Ready, 0);
+    if (ctx->WatchdogTimer != NULL) {
+        (VOID)WdfTimerStop(ctx->WatchdogTimer, FALSE);
+    }
+    WdfWaitLockAcquire(ctx->IoLock, NULL);
+    Sw49410ReleaseAllSlots(ctx);
+    WdfWaitLockRelease(ctx->IoLock);
     return STATUS_SUCCESS;
 }
 
@@ -977,6 +1282,29 @@ static NTSTATUS Sw49410EvtDeviceAdd(
     status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->IoLock);
     if (!NT_SUCCESS(status)) {
         return status;
+    }
+
+    {
+        WDF_WORKITEM_CONFIG wiCfg;
+        WDF_OBJECT_ATTRIBUTES wiAttrs;
+        WDF_TIMER_CONFIG tmrCfg;
+        WDF_OBJECT_ATTRIBUTES tmrAttrs;
+
+        WDF_WORKITEM_CONFIG_INIT(&wiCfg, Sw49410EvtRecoveryWorkItem);
+        WDF_OBJECT_ATTRIBUTES_INIT(&wiAttrs);
+        wiAttrs.ParentObject = device;
+        status = WdfWorkItemCreate(&wiCfg, &wiAttrs, &ctx->RecoveryWorkItem);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+
+        WDF_TIMER_CONFIG_INIT_PERIODIC(&tmrCfg, Sw49410EvtWatchdogTimer, SW49410_WATCHDOG_PERIOD_MS);
+        WDF_OBJECT_ATTRIBUTES_INIT(&tmrAttrs);
+        tmrAttrs.ParentObject = device;
+        status = WdfTimerCreate(&tmrCfg, &tmrAttrs, &ctx->WatchdogTimer);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
     }
 
     /* Passive-level GPIO interrupt so we can perform synchronous SPB-SPI I/O directly */
