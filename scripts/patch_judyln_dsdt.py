@@ -1,11 +1,11 @@
 """Patch LG G7 (judyln) DSDT.dsl:
 1. Fix MsPlatformDevicesLib UpdateNameAslCode AML header placeholder lengths
-2. Add Device (SPI6) (QCOM021E, _UID 6, 0x00894000, IRQ 0x027E, QGP0)
-3. Add \_SB.SPI6 PEP0 clock/BUSARB/TLMMGPIO (GPIO 85..88 func 1) entries to DFS1 & DFS2
-4. Fix Device (AUDD): SpiSerialBusV2 -> SpiSerialBus (v1 for qcspi850.sys) + CHLD QCOM0277/QCOM0262
+2. Add Device (SPI6) (QCOM021E, _UID 6, 0x00894000, IRQ 0x027E, QGP0) + PEP0 DFS1/DFS2
+3. Fix Device (AUDD): SpiSerialBus v1 on SPI9 + CHLD QCOM0277/QCOM0262 + ES9218P 3.5mm bypass in PEP0
+4. Add Device (IC11) (qupv3_se10_i2c, 0x00A88000, IRQ 0x0183, GPIO 55/56) + Device (AMP0) (GTFA9872 @ 0x34) + QUAD MI2S Rx in PEP0 AUDD COMPONENT 0x0D
 5. Update cust_touch.asl to bind TSC1 (LGSW1234) to \_SB.SPI6 (CS0, 6MHz, Mode 0) + GPIO 31 IRQ + GPIO 32 Reset
 6. Update cust_touch_resources.asl post-reset delay to 90ms
-7. Compile with iasl -ve and assert all fields + SPI6 + SPI9/AUDD + TSC1 + UFS0
+7. Compile with iasl -ve and assert all fields + SPI6 + SPI9/AUDD + IC11 + AMP0 + TSC1 + UFS0
 """
 import glob
 import os
@@ -275,6 +275,142 @@ def main():
     dsl = dsl.replace(pep_audd_anchor, pep_audd_new, 1)
     print("Patched PEP0 AUDD FSTATE 0: ES9218P Low Power Bypass (LDO19A + PMI8998_GPIO2=L + TLMM_GPIO40=H + PM8998_GPIO12=H)")
 
+    # 3d. Add Device (IC11) (qupv3_se10_i2c, 0x00A88000, IRQ 0x0183) + Device (AMP0) (GTFA9872 @ 0x34)
+    ic15_pos = dsl.find("Device (IC15)")
+    assert ic15_pos != -1, "Device (IC15) not found"
+    ic15_open = dsl.find("{", ic15_pos)
+    ic15_close = find_matching_brace(dsl, ic15_open)
+    ic11_and_amp0 = """
+
+        Device (IC11)
+        {
+            Name (_HID, "QCOM0220")  // _HID: Hardware ID
+            Alias (PSUB, _SUB)
+            Name (_UID, 0x0B)  // _UID: Unique ID
+            Name (_DEP, Package (0x02)  // _DEP: Dependencies
+            {
+                PEP0,
+                QGP1
+            })
+            Name (_CCA, Zero)  // _CCA: Cache Coherency Attribute
+            Method (_CRS, 0, NotSerialized)  // _CRS: Current Resource Settings
+            {
+                Name (RBUF, ResourceTemplate ()
+                {
+                    Memory32Fixed (ReadWrite,
+                        0x00A88000,         // Address Base
+                        0x00004000,         // Address Length
+                        )
+                    Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive, ,, )
+                    {
+                        0x00000183,
+                    }
+                })
+                Return (RBUF) /* \\_SB_.IC11._CRS.RBUF */
+            }
+        }
+
+        Device (AMP0)
+        {
+            Name (_HID, "GTFA9872")  // NXP TFA9872 Boombox Smart Amp (LG G7)
+            Alias (PSUB, _SUB)
+            Name (_UID, Zero)
+            Name (_DEP, Package (0x02)
+            {
+                IC11,
+                PEP0
+            })
+            Method (_CRS, 0, NotSerialized)
+            {
+                Name (RBUF, ResourceTemplate ()
+                {
+                    I2cSerialBus (0x0034, ControllerInitiated, 0x00061A80,
+                        AddressingMode7Bit, "\\\\_SB.IC11",
+                        0x00, ResourceConsumer, , )
+                })
+                Return (RBUF)
+            }
+        }"""
+    dsl = dsl[: ic15_close + 1] + ic11_and_amp0 + dsl[ic15_close + 1 :]
+    print("Added Device (IC11) (QUPV3 SE10 I2C) + Device (AMP0) (GTFA9872 @ 0x34)")
+
+    # 3e. Clone \_SB.IC15 PEP0 entry in BSRC -> \_SB.IC11 (wrap1_s2_clk, GPIO 55/56 func 1)
+    ic15_pep_idx = dsl.find('"\\\\_SB.IC15"')
+    assert ic15_pep_idx != -1, "PEP0 \\_SB.IC15 not found"
+    ic15_pkg_start = dsl.rfind("Package", 0, ic15_pep_idx)
+    ic15_pkg_open = dsl.find("{", ic15_pkg_start)
+    ic15_pkg_close = find_matching_brace(dsl, ic15_pkg_open)
+    ic15_pkg = dsl[ic15_pkg_start : ic15_pkg_close + 1]
+    ic11_pkg = ic15_pkg.replace('"\\\\_SB.IC15"', '"\\\\_SB.IC11"')
+    ic11_pkg = ic11_pkg.replace('"gcc_qupv3_wrap1_s6_clk"', '"gcc_qupv3_wrap1_s2_clk"')
+    # D0 active: GPIO 0x21/0x22 func 0x02 -> GPIO 0x37 (55) / 0x38 (56) func One (qup10), bias-disable (0)
+    ic11_pkg = re.sub(r"0x21(\s*,\s*One\s*,\s*)0x02", r"0x37\1One", ic11_pkg)
+    ic11_pkg = re.sub(r"0x22(\s*,\s*One\s*,\s*)0x02", r"0x38\1One", ic11_pkg)
+    # D3 sleep: GPIO 0x21/0x22 -> 0x37/0x38
+    ic11_pkg = ic11_pkg.replace("0x21,", "0x37,").replace("0x22,", "0x38,")
+    assert "0x37" in ic11_pkg and "0x38" in ic11_pkg and "gcc_qupv3_wrap1_s2_clk" in ic11_pkg, "IC11 PEP clone failed!"
+    dsl = dsl[: ic15_pkg_close + 1] + ", \n                " + ic11_pkg + dsl[ic15_pkg_close + 1 :]
+    bsrc_hdr = "Name (BSRC, Package (0x0B)"
+    assert bsrc_hdr in dsl, "BSRC Package (0x0B) not found!"
+    dsl = dsl.replace(bsrc_hdr, "Name (BSRC, Package (0x0C)", 1)
+    print("Added \\_SB.IC11 PEP0 entry to BSRC (0x0B -> 0x0C)")
+
+    # 3f. Fill PEP0 AUDD COMPONENT 0x0D (QUAD MI2S Rx for DeviceID 0x49 -> TFA9872):
+    # GPIO 61 (0x3D SD1), 58 (0x3A SCLK), 59 (0x3B WS), 57 (0x39 MCLK) -> func 1 (qua_mi2s), drive 8mA (0x03)
+    comp0d_anchor = (
+        '                    Package (0x04)\n'
+        '                    {\n'
+        '                        "COMPONENT", \n'
+        '                        0x0D, \n'
+        '                        Package (0x02)\n'
+        '                        {\n'
+        '                            "FSTATE", \n'
+        '                            Zero\n'
+        '                        }, \n'
+        '\n'
+        '                        Package (0x02)\n'
+        '                        {\n'
+        '                            "FSTATE", \n'
+        '                            One\n'
+        '                        }\n'
+        '                    },'
+    )
+    comp0d_new = (
+        '                    Package (0x04)\n'
+        '                    {\n'
+        '                        "COMPONENT", \n'
+        '                        0x0D, \n'
+        '                        Package (0x06)\n'
+        '                        {\n'
+        '                            "FSTATE", \n'
+        '                            Zero, \n'
+        '                            Package (0x02) { "TLMMGPIO", Package (0x06) { 0x3D, One, One, One, Zero, 0x03 } }, \n'
+        '                            Package (0x02) { "TLMMGPIO", Package (0x06) { 0x3A, One, One, One, Zero, 0x03 } }, \n'
+        '                            Package (0x02) { "TLMMGPIO", Package (0x06) { 0x3B, One, One, One, Zero, 0x03 } }, \n'
+        '                            Package (0x02) { "TLMMGPIO", Package (0x06) { 0x39, One, One, One, Zero, 0x03 } }\n'
+        '                        }, \n'
+        '\n'
+        '                        Package (0x06)\n'
+        '                        {\n'
+        '                            "FSTATE", \n'
+        '                            One, \n'
+        '                            Package (0x02) { "TLMMGPIO", Package (0x06) { 0x3D, Zero, Zero, Zero, One, Zero } }, \n'
+        '                            Package (0x02) { "TLMMGPIO", Package (0x06) { 0x3A, Zero, Zero, Zero, One, Zero } }, \n'
+        '                            Package (0x02) { "TLMMGPIO", Package (0x06) { 0x3B, Zero, Zero, Zero, One, Zero } }, \n'
+        '                            Package (0x02) { "TLMMGPIO", Package (0x06) { 0x39, Zero, Zero, Zero, One, Zero } }\n'
+        '                        }\n'
+        '                    },'
+    )
+    # Scope replacement strictly inside AUDD PEP0 block so we don't touch any other device's COMPONENT 0x0D!
+    audd_pep_s = dsl.find('"\\\\_SB.ADSP.SLM1.ADCM.AUDD"')
+    audd_pep_e = dsl.find('"\\\\_SB.ADSP.SLM1.ADCM.AUDD.MBHC"', audd_pep_s)
+    assert audd_pep_s != -1 and audd_pep_e != -1
+    audd_pep_blk = dsl[audd_pep_s:audd_pep_e]
+    assert comp0d_anchor in audd_pep_blk, "PEP0 AUDD COMPONENT 0x0D anchor not found!"
+    audd_pep_blk = audd_pep_blk.replace(comp0d_anchor, comp0d_new, 1)
+    dsl = dsl[:audd_pep_s] + audd_pep_blk + dsl[audd_pep_e:]
+    print("Patched PEP0 AUDD COMPONENT 0x0D: QUAD MI2S Rx TLMMGPIO (GPIO 61, 58, 59, 57)")
+
     open(dsl_path, "w", encoding="utf-8").write(dsl)
 
     # 4. Update cust_touch.asl for SW49410 on SPI6 (CS0, 6MHz, Mode 0) + GPIO 31 IRQ + GPIO 32 Reset
@@ -385,7 +521,7 @@ Device (TSC1)
         pfx = aml[idx + 5]
         avail = (aml.find(b"\x00", idx + 6) - (idx + 6) + 1) if pfx == 0x0D else prefix_len.get(pfx, 0)
         assert avail >= req_len, f"OVERFLOW on {name.decode()}: avail={avail} < req={req_len}"
-    for tok in (b"UFS0", b"SPI6", b"LGSW1234", b"gcc_qupv3_wrap0_s5_clk", b"AUDD\\QCOM0277", b"AUDD\\QCOM0262"):
+    for tok in (b"UFS0", b"SPI6", b"LGSW1234", b"gcc_qupv3_wrap0_s5_clk", b"AUDD\\QCOM0277", b"AUDD\\QCOM0262", b"IC11", b"GTFA9872", b"gcc_qupv3_wrap1_s2_clk"):
         assert tok in aml, f"Missing {tok} in compiled DSDT.aml!"
     # Verify both TSC1 (\_SB.SPI6) and AUDD (\_SB.SPI9) SpiSerialBus descriptors have RevisionId == 0x01
     for label, target in (("TSC1", b"\\_SB.SPI6\x00"), ("AUDD", b"\\_SB.SPI9\x00")):
