@@ -155,10 +155,10 @@ Device (TSC1)
     {
         Name (RBUF, ResourceTemplate ()
         {
-            SpiSerialBusV2 (0x0000, PolarityLow, FourWireMode, 0x08,
+            SpiSerialBus (0x0000, PolarityLow, FourWireMode, 0x08,
                 ControllerInitiated, 0x005B8D80, ClockPolarityLow,
                 ClockPhaseFirst, "\\\\_SB.SPI6",
-                0x00, ResourceConsumer, , Exclusive,
+                0x00, ResourceConsumer, ,
                 RawDataBuffer (0x07)
                 {
                     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
@@ -247,6 +247,17 @@ Device (TSC1)
         assert avail >= req_len, f"OVERFLOW on {name.decode()}: avail={avail} < req={req_len}"
     for tok in (b"UFS0", b"SPI6", b"LGSW1234", b"gcc_qupv3_wrap0_s5_clk"):
         assert tok in aml, f"Missing {tok} in compiled DSDT.aml!"
+    # Verify TSC1 SpiSerialBus descriptor has RevisionId == 0x01 (required by qcspi850.sys parse_connection!)
+    spi6_pos = aml.rfind(b"\\_SB.SPI6\x00")
+    assert spi6_pos != -1, "Missing \\_SB.SPI6 resource source string in DSDT.aml"
+    chunk = aml[spi6_pos - 36 : spi6_pos + 12]
+    tag_off = chunk.find(b"\x8e")
+    assert tag_off != -1, f"Missing 0x8E SpiSerialBus tag before \\_SB.SPI6: {chunk.hex()}"
+    d = chunk[tag_off:]
+    rev_id, res_idx, bus_type, type_rev = d[3], d[4], d[5], d[9]
+    type_data_len = d[10] | (d[11] << 8)
+    print(f"TSC1 SpiSerialBus: Tag=0x{d[0]:02x} RevId=0x{rev_id:02x} ResSrcIdx=0x{res_idx:02x} BusType=0x{bus_type:02x} TypeRev=0x{type_rev:02x} TypeDataLen=0x{type_data_len:04x}")
+    assert (rev_id, res_idx, bus_type, type_rev, type_data_len) == (1, 0, 2, 1, 16), "SpiSerialBus descriptor mismatch for qcspi850!"
     print("ALL ASSERTIONS PASSED!")
 
     dst = os.path.join(edk2_dir, "Platform/LG/sdm845/AcpiTables/judyln/DSDT.aml")
