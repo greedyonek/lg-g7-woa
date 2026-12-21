@@ -151,14 +151,16 @@ def main():
         r'ControllerInitiated,\s*0x016E3600,\s*ClockPolarityLow,\s*'
         r'ClockPhaseFirst,\s*"\\\\_SB\.SPI9",\s*'
         r'0x00,\s*ResourceConsumer,\s*,\s*Exclusive,',
-        'SpiSerialBus (0x0000, PolarityLow, FourWireMode, 0x08,\n'
-        '                                    ControllerInitiated, 0x016E3600, ClockPolarityLow,\n'
-        '                                    ClockPhaseFirst, "\\\\_SB.SPI9",\n'
-        '                                    0x00, ResourceConsumer, ,',
+        lambda _m: (
+            'SpiSerialBus (0x0000, PolarityLow, FourWireMode, 0x08,\n'
+            '                                    ControllerInitiated, 0x016E3600, ClockPolarityLow,\n'
+            '                                    ClockPhaseFirst, "\\\\_SB.SPI9",\n'
+            '                                    0x00, ResourceConsumer, ,'
+        ),
         audd_blk,
         count=1,
     )
-    assert audd_new != audd_blk, "Failed to replace AUDD SpiSerialBusV2!"
+    assert audd_new != audd_blk and '"\\\\_SB.SPI9"' in audd_new, "Failed to replace AUDD SpiSerialBusV2!"
     audd_new = audd_new.replace('"AUDD\\\\SAMM0803"', '"AUDD\\\\QCOM0277"')
     audd_new = audd_new.replace('"AUDD\\\\SAMM0801"', '"AUDD\\\\QCOM0262"')
     dsl = dsl[:audd_pos] + audd_new + dsl[audd_close + 1 :]
